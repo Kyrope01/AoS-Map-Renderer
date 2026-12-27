@@ -2145,6 +2145,8 @@ export const VoxelViewport = forwardRef<VoxelViewportHandle, VoxelViewportProps>
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
       window.addEventListener('blur', onWindowBlur);
+      renderer.domElement.addEventListener('pointercancel', onWindowBlur);
+      renderer.domElement.addEventListener('lostpointercapture', onWindowBlur);
 
       // Orthographic zoom survives a perspective <-> orthographic round trip.
       let savedOrthoZoom = 1;
@@ -2152,6 +2154,7 @@ export const VoxelViewport = forwardRef<VoxelViewportHandle, VoxelViewportProps>
       let lastLightAz = settingsRef.current.lightAzimuth;
       let lastLightEl = settingsRef.current.lightElevation;
       let lastSliceAxis = settingsRef.current.sliceAxis;
+      let lastSlicePosition = settingsRef.current.slicePosition;
       let sliceActive = false;
 
       /**
@@ -2282,6 +2285,12 @@ export const VoxelViewport = forwardRef<VoxelViewportHandle, VoxelViewportProps>
         keyLight.color.copy(_lightColor);
         keyLight.intensity = s.lightIntensity;
 
+        // Voxlap 2011 and Scenic GI reproduce game-client shading (fixed byte/gamma
+        // space) which has no filmic tone mapping; keep the scene linear for OutputPass.
+        renderer.toneMapping =
+          s.shaderMode === 'voxlap' || s.shaderMode === 'atmospheric'
+            ? THREE.NoToneMapping
+            : THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = s.exposure;
 
         voxelMesh.material = materials[s.shaderMode];
@@ -2302,10 +2311,15 @@ export const VoxelViewport = forwardRef<VoxelViewportHandle, VoxelViewportProps>
         );
 
         syncSlicePlanes(s, modelBounds);
-        if (sliceActive || s.sliceAxis !== lastSliceAxis) {
-          // The shadow pass is manual (autoUpdate = false) and now respects the
-          // clip plane, so the atlas must be rebuilt whenever the cut moves.
+        if (
+          s.sliceAxis !== lastSliceAxis ||
+          (sliceActive && s.slicePosition !== lastSlicePosition)
+        ) {
+          // The shadow pass is manual (autoUpdate = false) and respects the clip
+          // plane, so rebuild only when the cut itself moves — not on every
+          // unrelated settings tick while a slice is active.
           lastSliceAxis = s.sliceAxis;
+          lastSlicePosition = s.slicePosition;
           renderer.shadowMap.needsUpdate = true;
         }
 
@@ -2688,6 +2702,7 @@ const syncMesh = (meshData: BuiltVoxelMesh | null, instantCamera = false) => {
       };
 
       const exportGif = async (filename: string) => {
+        if (isExporting) return;
         isExporting = true;
         if (shadowDirty) requestShadowRebuild(true);
         const resumeLoopAfterExport = isLoopRunning;
@@ -2889,6 +2904,8 @@ const syncMesh = (meshData: BuiltVoxelMesh | null, instantCamera = false) => {
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('keyup', onKeyUp);
         window.removeEventListener('blur', onWindowBlur);
+        renderer.domElement.removeEventListener('pointercancel', onWindowBlur);
+        renderer.domElement.removeEventListener('lostpointercapture', onWindowBlur);
         renderer.domElement.removeEventListener('pointerdown', onPlayerCapturePointerDown, {
           capture: true,
         });

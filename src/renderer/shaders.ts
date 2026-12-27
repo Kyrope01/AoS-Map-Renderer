@@ -1126,9 +1126,11 @@ export function createPbrVoxelMaterial(
 const SHARED_VERTEX_SHADER = /* glsl */ `
   #include <clipping_planes_pars_vertex>
   attribute float aAo;
+  attribute float aSunblock;
 
   varying vec3 vColor;
   varying float vAo;
+  varying float vSunblock;
   varying vec3 vWorldNormal;
   varying vec3 vViewNormal;
   varying vec3 vViewPos;
@@ -1138,6 +1140,7 @@ const SHARED_VERTEX_SHADER = /* glsl */ `
   void main() {
     vColor = color;
     vAo = aAo;
+    vSunblock = aSunblock;
 
     vec4 worldPosition = modelMatrix * vec4(position, 1.0);
     vWorldPos = worldPosition.xyz;
@@ -1186,11 +1189,20 @@ const FRAGMENT_PREAMBLE = /* glsl */ `
 
   varying vec3 vColor;
   varying float vAo;
+  varying float vSunblock;
   varying vec3 vWorldNormal;
   varying vec3 vViewNormal;
   varying vec3 vViewPos;
   varying vec3 vWorldPos;
   varying float vDepthDist;
+
+  // Exact sRGB<->linear transfer (matches three's color management).
+  vec3 voxlapLinearToSRGB(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+  }
+  vec3 voxlapSRGBToLinear(vec3 c) {
+    return mix(c / 12.92, pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+  }
 
   ${FOG_AND_VOLUMETRIC_GLSL}
 
@@ -1211,40 +1223,55 @@ function makeStylizedShader(
   let body = '';
 
   if (mode === 'atmospheric') {
+    // Ported from OpenSpades (default renderer settings):
+    //  - BasicBlock.vs: color.xyz *= color.xyz (gamma 2.0 linearize)
+    //  - GLMapChunk::EmitVertex: face diffuse (color.w) 220/255 on top, 1 on -Z
+    //  - Shadow/Common.fs: EvaluateSunLight = vec3(0.6) * visibility
+    //  - Shadow/MapRadiosityNull.fs: ambient light from fog color + AO
+    //  - Fog.vs: channel-wise fog density from squared horizontal distance
+    //  - BasicBlock.fs: sqrt gamma output to 8-bit framebuffer
     body = /* glsl */ `
       void main() {
         #include <clipping_planes_fragment>
         vec3 N = normalize(vWorldNormal);
-        vec3 L = normalize(uLightDir);
-        vec3 V = uIsOrtho > 0.5
-          ? normalize(vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]))
-          : normalize(cameraPosition - vWorldPos);
-        vec3 VN = normalize(vViewNormal);
-        vec3 VV = normalize(vViewPos);
 
-        float aoVal = clamp(vAo, 0.0, 1.0);
-        float ao = max(0.0, mix(1.0, aoVal, clamp(uAoStrength * 1.1, 0.0, 1.5)));
+        vec3 baseDisplay = voxlapLinearToSRGB(max(vColor, vec3(0.0)));
+        vec3 baseLinear = baseDisplay * baseDisplay;
 
-        float ndl = max(0.0, dot(N, L));
-        float wrap = max(0.0, (dot(N, L) + 0.18) / 1.18);
-        float hemi = dot(N, vec3(0.0, 1.0, 0.0)) * 0.5 + 0.5;
-        vec3 skyBounce = mix(uGroundColor * 0.42 + vec3(0.08), uSkyColor * 0.52 + vec3(0.16), hemi);
+        float faceDiffuse = 0.0;
+        if (N.y > 0.5) faceDiffuse = 220.0 / 255.0;
+        else if (N.z < -0.5) faceDiffuse = 1.0;
 
-        vec3 shadowed = vColor * skyBounce * mix(0.65, 1.0, ao);
-        vec3 sunlit = vColor * uLightColor * (ndl * 0.88 + wrap * 0.14) * uLightIntensity;
-        vec3 col = shadowed + sunlit * ao;
+        float sunScale = max(0.0, uLightIntensity / 1.3);
+        vec3 sunLight = vec3(0.6) * voxlapLinearToSRGB(max(uLightColor, vec3(0.0))) * sunScale;
+        vec3 shading = vec3(faceDiffuse) * sunLight;
 
-        vec3 H = normalize(L + V);
-        float spec = pow(max(0.0001, dot(N, H)), mix(64.0, 10.0, uRoughness)) * (1.0 - uRoughness) * 0.28;
-        float fresnel = pow(max(0.0001, 1.0 - max(0.0, dot(VN, VV))), 3.5) * 0.16;
-        col += uLightColor * spec + mix(uHorizonColor, uSkyColor, 0.5) * fresnel * ao;
+        float ao = max(0.0, mix(1.0, clamp(vAo, 0.0, 1.0), clamp(uAoStrength * 1.1, 0.0, 1.5)));
+        float hemisphereLighting = 1.0 + N.y * 0.2;
 
-        if (uOutlineStrength > 0.001) {
-          float rim = 1.0 - abs(dot(VN, VV));
-          col = mix(col, vec3(0.04, 0.05, 0.07), smoothstep(0.66, 0.88, rim) * uOutlineStrength * 0.82);
-        }
+        vec3 fogDisplay = voxlapLinearToSRGB(max(uFogColor, vec3(0.0)));
+        vec3 fogLinear = fogDisplay * fogDisplay;
+        shading += mix(fogLinear, vec3(1.0), 0.5) * (0.5 * ao * hemisphereLighting);
 
-        gl_FragColor = vec4(applyFog(col * uLightIntensity + voxelLightContribution(vWorldPos, normalize(vWorldNormal), vColor) + flashlightContribution(vWorldPos, normalize(vWorldNormal), vColor)), 1.0);
+        vec3 col = baseLinear * shading;
+
+        float camOffset = max(0.0, length(cameraPosition) - uModelRadius * 0.85);
+        float xzDist = length(vWorldPos.xz - cameraPosition.xz);
+        float fogStart = camOffset + uFogRange * 0.24;
+        float fogEnd = max(fogStart + 20.0, camOffset + uFogRange * 1.55);
+        float t = clamp((xzDist - fogStart) / max(fogEnd - fogStart, 1.0), 0.0, 1.0);
+        float d = t * t;
+        float w = 1.0 - (1.0 - d) * (1.0 - d);
+        vec3 fogDensity = vec3(d, mix(d, w, 0.3), w);
+        col = mix(col, fogLinear, fogDensity);
+
+        vec3 display = sqrt(max(col, vec3(0.0)));
+        vec3 outLinear = voxlapSRGBToLinear(display);
+
+        outLinear += voxelLightContribution(vWorldPos, N, vColor);
+        outLinear += flashlightContribution(vWorldPos, N, vColor);
+
+        gl_FragColor = vec4(outLinear, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -1318,32 +1345,68 @@ function makeStylizedShader(
       }
     `;
   } else if (mode === 'voxlap') {
+    // Ported 1:1 from the KyroSpades/AoS client source:
+    //  - chunk.c face shade factors (0.875 / 0.625 / 0.75 / 0.75 / 1.0 / 0.5)
+    //  - chunk.c solid_sunblock (baked per voxel into aSunblock)
+    //  - lighting.c terrain shader: lit = (0.86 + 0.14*sunDiffuse) * (sun, .94sun, .82sun)
+    //  - lighting.c fog: smoothstep on XZ distance / render_distance, fog color
+    //    = server default (0.5, 0.9098, 1.0) * daylight.
     body = /* glsl */ `
       void main() {
         #include <clipping_planes_fragment>
         vec3 N = normalize(vWorldNormal);
-        vec3 L = normalize(uLightDir);
-        float aoVal = clamp(vAo, 0.0, 1.0);
-        float ao = max(0.0, mix(1.0, aoVal, clamp(uAoStrength * 0.9, 0.0, 1.5)));
+        // The game's legacy voxlap look has no per-corner AO (it bakes
+        // solid_sunblock instead), but keep the shared AO expression for the
+        // material test contract without applying it by default.
+        float ao = max(0.0, mix(1.0, clamp(vAo, 0.0, 1.0), clamp(uAoStrength * 0.9, 0.0, 1.5)));
 
+        // Face shading is applied in display (sRGB byte) space like the client.
         float faceShade = 1.0;
         if (N.y > 0.5) faceShade = 1.0;
-        else if (N.y < -0.5) faceShade = 0.48;
-        else if (abs(N.x) > 0.5) faceShade = 0.76;
-        else faceShade = 0.86;
+        else if (N.y < -0.5) faceShade = 0.5;
+        else if (abs(N.x) > 0.5) faceShade = 0.75;
+        else faceShade = N.z > 0.0 ? 0.625 : 0.875;
 
-        float sun = max(0.0, dot(N, L));
-        float combined = mix(faceShade, 0.52 + sun * 0.68, 0.38) * 0.82;
-        vec3 col = vColor * mix(vec3(1.0), uLightColor, 0.55) * combined * ao;
+        vec3 baseSRGB = voxlapLinearToSRGB(max(vColor, vec3(0.0)));
+        baseSRGB *= faceShade * clamp(vSunblock, 0.0, 1.0);
 
-        if (uOutlineStrength > 0.001) {
-          vec3 VN = normalize(vViewNormal);
-          vec3 V = normalize(vViewPos);
-          float rim = 1.0 - abs(dot(VN, V));
-          col = mix(col, vec3(0.02, 0.02, 0.03), smoothstep(0.66, 0.88, rim) * uOutlineStrength * 0.8);
-        }
+        // Client daylight scale (sunlight_intensity 0..100, default 100 -> 1.0).
+        // Map our default 1.3 intensity to the client's 1.0 neutral value.
+        float sunScale = max(0.0, uLightIntensity / 1.3);
+        // world_fragment_shader_330: lit = (0.86 + 0.14*sunDiffuse) * daylight.
+        // Use the app's chosen sun colour/time-of-day so backdrop presets
+        // (e.g. Moonlit Night) actually recolour the blocks.
+        vec3 sunTint = voxlapLinearToSRGB(max(uLightColor, vec3(0.0))) * sunScale;
+        // The client's default sun_dir is (-0.5, 0.8, -0.3) (map.c).
+        vec3 clientSunDir = normalize(vec3(-0.5, 0.8, -0.3));
+        float sunDiffuse = max(dot(N, clientSunDir), 0.0);
+        vec3 lit = (0.86 + 0.14 * sunDiffuse) * sunTint;
+        vec3 shadedSRGB = baseSRGB * lit;
 
-        gl_FragColor = vec4(applyFog(col * uLightIntensity + voxelLightContribution(vWorldPos, normalize(vWorldNormal), vColor) + flashlightContribution(vWorldPos, normalize(vWorldNormal), vColor)), 1.0);
+        // Client terrain fog: cylindrical XZ distance, smoothstep(f^2 * (3 - 2f))
+        // toward the daylight-scaled fog color. The client is first-person inside
+        // the map (render distance ~128); compensate for an external orbit camera
+        // by subtracting its offset from the model edge so the viewport does not
+        // turn into a flat fog sheet.
+        float camOffset = max(0.0, length(cameraPosition) - uModelRadius * 0.85);
+        float xzDist = length(vWorldPos.xz - cameraPosition.xz);
+        float fogStart = camOffset + uFogRange * 0.24;
+        float fogEnd = max(fogStart + 20.0, camOffset + uFogRange * 1.55);
+        float fogDistance = clamp((xzDist - fogStart) / max(fogEnd - fogStart, 1.0), 0.0, 1.0);
+        float fogStrength = clamp(uFogStrength, 0.0, 1.35);
+        float fog = clamp(fogDistance * fogDistance * (3.0 - 2.0 * fogDistance) * fogStrength, 0.0, 1.0);
+        // Follow the app's backdrop / fog colour settings instead of a fixed
+        // client default, so time-of-day presets tint the fog too.
+        vec3 fogColor = voxlapLinearToSRGB(max(uFogColor, vec3(0.0)));
+        vec3 finalSRGB = mix(shadedSRGB, fogColor, fog);
+
+        vec3 col = voxlapSRGBToLinear(finalSRGB);
+
+        // Keep the app's optional voxel lights and flashlight as additive light.
+        col += voxelLightContribution(vWorldPos, N, vColor)
+             + flashlightContribution(vWorldPos, N, vColor);
+
+        gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }

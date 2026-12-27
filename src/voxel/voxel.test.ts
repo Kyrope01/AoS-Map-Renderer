@@ -10,6 +10,7 @@ import {
   computeUpscaledDimensions,
   formatResolutionLabel,
   MAX_EXPORT_LONG_EDGE,
+  MAX_EXPORT_PIXELS,
   SINGLE_PASS_MAX_PIXELS,
 } from './exportResolution';
 import { VoxelParseError } from './types';
@@ -307,10 +308,11 @@ test('upscaled export dimensions preserve aspect ratio from display res up to 16
   assert.equal(same.height, 900);
   assert.equal(same.scale, 1);
 
-  const max16k = computeUpscaledDimensions(1440, 900, 20000);
-  assert.equal(max16k.width, MAX_EXPORT_LONG_EDGE);
-  assert.equal(max16k.height, 9600);
-  assert.equal(formatResolutionLabel(max16k.width, max16k.height), '15360×9600 (16K)');
+  const capped = computeUpscaledDimensions(1440, 900, 20000);
+  assert.ok(capped.width * capped.height <= MAX_EXPORT_PIXELS);
+  assert.equal(capped.width, 10362);
+  assert.equal(capped.height, 6476);
+  assert.ok(Math.abs(capped.width / capped.height - 1440 / 900) < 0.01);
 
   const portrait16k = computeUpscaledDimensions(390, 844, 20000);
   assert.ok(portrait16k.height <= MAX_EXPORT_LONG_EDGE);
@@ -489,4 +491,32 @@ test('kv6 and vxl parsers never crash with non-VoxelParseError on arbitrary bina
       assert.ok(e instanceof VoxelParseError, `parseVxl fuzz threw unexpected error: ${String(e)}`);
     }
   }
+});
+
+test('voxlap sunblock matches solid_sunblock for open sky and occluded columns', () => {
+  // 2x1x2 map with an overhang directly above (x=0,z=0).
+  // Height 16 so the diagonal sweep stays inside the grid.
+  const buf = encodeVxl(4, 4, 16, (gx, gy, gz) => {
+    if (gy === 0) return 0x2a76afff; // base floor
+    // Overhang at x=0, z=0, y=1 and y=2 shadows the diagonal upward/-Z path.
+    if (gx === 0 && gz === 0 && (gy === 1 || gy === 2)) return 0x808080ff;
+    return 0;
+  });
+  const grid = parseVxl(buf, { width: 4, depth: 4, height: 16 });
+  const data = buildVoxelGeometryData(grid);
+  let minSun = 1;
+  let maxSun = 0;
+  for (let i = 0; i < data.sunblock.length; i++) {
+    minSun = Math.min(minSun, data.sunblock[i]);
+    maxSun = Math.max(maxSun, data.sunblock[i]);
+  }
+  assert.ok(maxSun <= 1 && maxSun > 0.9, 'fully open sky should be 1.0');
+  assert.ok(minSun < 1, 'overhang should reduce sunblock');
+  assert.equal(data.sunblock.length, data.positions.length / 3);
+});
+
+test('sparse kv6 with a gigantic bounding volume is rejected before meshing', () => {
+  const buf = encodeKv6(512, 512, 512, [{ x: 1, y: 1, z: 1, r: 1, g: 2, b: 3 }]);
+  const grid = parseKv6(buf);
+  assert.throws(() => buildVoxelGeometry(grid), /too complex/i);
 });

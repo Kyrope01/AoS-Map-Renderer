@@ -87,6 +87,8 @@ interface LoadedModel {
   precomputedShadow: PrecomputedShadowData;
 }
 
+const MAX_MODEL_FILE_BYTES = 96 * 1024 * 1024;
+
 export default function App() {
   const viewportRef = useRef<VoxelViewportHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -94,7 +96,9 @@ export default function App() {
   const loadRequestIdRef = useRef(0);
 
   const [settings, setSettings] = useState<RenderSettings>(DEFAULT_SETTINGS);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 640,
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState<string | null>(null);
   const [loadedModel, setLoadedModel] = useState<LoadedModel | null>(null);
@@ -122,6 +126,24 @@ export default function App() {
   sidebarCollapsedRef.current = sidebarCollapsed;
 
   const workerCancelRef = useRef<(() => void) | null>(null);
+  const savedVxlLookRef = useRef<Pick<
+    RenderSettings,
+    'backdrop' | 'customZenithColor' | 'customHorizonColor'
+  > | null>(null);
+
+  // Stop the browser from navigating away when a file is dropped outside the
+  // canvas/drop target (which would destroy the whole session).
+  useEffect(() => {
+    const prevent = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -283,33 +305,41 @@ export default function App() {
     setErrorMsg(null);
     const lower = file.name.toLowerCase();
 
+    // Any new drop supersedes an in-flight load (including unsupported files).
+    const requestId = ++loadRequestIdRef.current;
+    workerCancelRef.current?.();
+    workerCancelRef.current = null;
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+
     let format: VoxelFormat | null = null;
     if (lower.endsWith('.kv6')) format = 'kv6';
     else if (lower.endsWith('.vxl')) format = 'vxl';
 
     if (!format) {
+      setLoadingFile(null);
       setErrorMsg(
         `Unsupported file "${file.name}". Please choose an Ace of Spades .vxl map or Voxlap .kv6 model.`,
       );
       return;
     }
 
-    const requestId = ++loadRequestIdRef.current;
+    if (file.size > MAX_MODEL_FILE_BYTES) {
+      setLoadingFile(null);
+      setErrorMsg(
+        `"${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MiB. Maximum supported model size is ${MAX_MODEL_FILE_BYTES / (1024 * 1024)} MiB.`,
+      );
+      return;
+    }
+
     setLoadingFile(file.name);
     let worker: Worker | null = null;
 
     try {
       const arrayBuffer = await file.arrayBuffer();
       if (loadRequestIdRef.current !== requestId) return;
-
-      // Cancel & terminate any stale in-flight worker so rapid successive drops
-      // immediately settle superseded promises without starving CPU cores.
-      workerCancelRef.current?.();
-      workerCancelRef.current = null;
-      if (workerRef.current) {
-        workerRef.current.terminate();
-        workerRef.current = null;
-      }
 
       const activeWorker = new VoxelWorker();
       worker = activeWorker;
@@ -354,12 +384,27 @@ export default function App() {
       const baseName = file.name.replace(/\.(kv6|vxl)$/i, '');
 
       if (grid.format === 'kv6') {
-        setSettings((prev) => ({
-          ...prev,
-          backdrop: 'custom',
-          customZenithColor: '#000000',
-          customHorizonColor: '#000000',
-        }));
+        // KV6 models look best against the graphite backdrop. Remember the
+        // user's VXL look instead of overwriting their custom sky with black.
+        setSettings((prev) => {
+          if (prev.backdrop !== 'graphite') {
+            savedVxlLookRef.current = {
+              backdrop: prev.backdrop,
+              customZenithColor: prev.customZenithColor,
+              customHorizonColor: prev.customHorizonColor,
+            };
+          }
+          return { ...prev, backdrop: 'graphite' };
+        });
+      } else {
+        setSettings((prev) => {
+          const saved = savedVxlLookRef.current;
+          savedVxlLookRef.current = null;
+          if (saved && prev.backdrop === 'graphite') {
+            return { ...prev, ...saved };
+          }
+          return prev;
+        });
       }
 
       setLoadedModel({
@@ -421,13 +466,12 @@ export default function App() {
   // 'Esc' cancels voxel picking / closes the floating light panel.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      const editable =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLSelectElement
-      ) {
-        return;
-      }
+        e.target instanceof HTMLSelectElement;
+      if (editable && e.key !== 'Escape') return;
       if (e.key === 'h' || e.key === 'H') {
         setSidebarCollapsed((prev) => !prev);
       } else if (e.key === 'f' || e.key === 'F') {
@@ -436,6 +480,7 @@ export default function App() {
           cameraMode: prev.cameraMode === 'orbit' ? 'free' : 'orbit',
         }));
       } else if (e.key === 'Escape') {
+        if (editable && e.target instanceof HTMLElement) e.target.blur();
         setPickingLight((prev) => (prev ? false : prev));
         setSelectedLightId((prev) => (prev ? null : prev));
         setPlacingPlayerPreset((prev) => (prev ? null : prev));
@@ -866,9 +911,9 @@ export default function App() {
         onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
         onUpdateSettings={updateSettings}
         onResetDefaults={() => {
+          // "Reset all render settings" only resets settings — lights and
+          // spawned players are user scene content and must be preserved.
           setSettings(DEFAULT_SETTINGS);
-          clearVoxelLights();
-          clearSpawnedPlayers();
         }}
         voxelLights={voxelLights}
         shadowWarning={shadowWarning}

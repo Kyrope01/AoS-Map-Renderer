@@ -79,3 +79,21 @@ test('raycastVoxelGrid respects maxDist and misses empty rays', () => {
   assert.equal(raycastVoxelGrid(grid, origin, dir, 5, offset), null);
   assert.equal(raycastVoxelGrid(grid, new THREE.Vector3(5.5, 20, 5.5), dir, 100, offset), null);
 });
+
+test('raycastVoxelGrid resolves kept voxels behind a slice-clipped contiguous column', () => {
+  const solids: [number, number, number][] = [];
+  for (let y = 0; y < 16; y++) solids.push([8, y, 8]);
+  const grid = makeGrid(16, 16, 16, solids);
+  const offset = new THREE.Vector3(8, 0, 8);
+  const origin = new THREE.Vector3(0.5, 20, 0.5);
+  const dir = new THREE.Vector3(0, -1, 0);
+
+  // Slice removes everything above worldY 7. The solid voxel at y=15 is
+  // clipped, and the kept column below must still be pickable through it.
+  const hit = raycastVoxelGrid(grid, origin, dir, 100, offset, (_wx, wy) => wy <= 7);
+  assert.ok(hit);
+  assert.equal(hit.x, 8);
+  assert.equal(hit.y, 6);
+  assert.equal(hit.z, 8);
+  assert.deepEqual(hit.normal.toArray(), [0, 1, 0]);
+});

@@ -266,6 +266,7 @@ export function parseVxl(
 
       let airStart = 0;
       pendingBottomLen = 0;
+      let hasPending = false;
       let colLo = 0;
       let colHi = 0;
 
@@ -282,8 +283,11 @@ export function parseVxl(
         const spanAirStart = bytes[pos + 3];
         pos += 4;
 
-        // If previous span had bottom-facing surface colors, they end at spanAirStart - 1
-        if (pendingBottomLen > 0) {
+        // Flush the previous span's tail: solid voxels down to the next span's
+        // air start, plus any bottom-facing surface colors. This must run even
+        // when the span declared zero bottom colors, or the solid gap between
+        // two spans is lost.
+        if (hasPending) {
           const bLen = pendingBottomLen;
           const bStart = spanAirStart - bLen;
           if (bStart < 0 || spanAirStart > height) {
@@ -308,6 +312,7 @@ export function parseVxl(
             surfLen++;
           }
           pendingBottomLen = 0;
+          hasPending = false;
         }
 
         // Real AoS .vxl files can emit topEnd = topStart - 1 (e.g. [44, 43]) for a 0-length top color run
@@ -378,6 +383,7 @@ export function parseVxl(
 
         airStart = effectiveTopEnd + 1;
         pendingBottomLen = lenBottom;
+        hasPending = true;
         for (let i = 0; i < lenBottom; i++) {
           const b = bytes[pos];
           const g = bytes[pos + 1];
@@ -436,10 +442,14 @@ export function parseVxl(
     return bestCol !== null ? (0xff << 24) | bestCol : null;
   };
 
-  if (borderHist.size > 0) {
-    waterColor = pickTopColor(borderHist);
-  } else if (interiorHist.size > 0) {
-    waterColor = pickTopColor(interiorHist);
+  // Combine border and interior votes instead of always preferring the border,
+  // so a single exposed border voxel cannot outvote a large interior body.
+  const combinedHist = new Map<number, number>(interiorHist);
+  for (const [col, cnt] of borderHist.entries()) {
+    combinedHist.set(col, (combinedHist.get(col) ?? 0) + cnt);
+  }
+  if (combinedHist.size > 0) {
+    waterColor = pickTopColor(combinedHist);
   }
 
   return new VxlGrid(

@@ -64,6 +64,30 @@ if (leftovers.length > 0) {
   process.exit(1);
 }
 
+// Consumed-files assertion: every emitted asset must have been inlined. Any
+// leftover file (e.g. a lazy-loaded chunk or a worker bundle) would be deleted
+// below and silently break the shipped artifact.
+const assetsDir = path.join(dist, 'assets');
+const expectedAssets = new Set();
+for (const m of readFileSync(path.join(dist, entryName), 'utf8').matchAll(
+  /(?:href|src)="\.?\/(assets\/[^"]+)"/g,
+)) {
+  expectedAssets.add(path.basename(m[1]));
+}
+let emittedAssets = [];
+try {
+  emittedAssets = readdirSync(assetsDir);
+} catch {
+  emittedAssets = [];
+}
+const unreferenced = emittedAssets.filter((f) => !expectedAssets.has(f));
+if (unreferenced.length > 0) {
+  console.error(
+    `inline-build: emitted assets were not inlined (lazy chunk/worker?): ${unreferenced.join(', ')}`,
+  );
+  process.exit(1);
+}
+
 writeFileSync(path.join(dist, 'index.html'), html);
 if (entryName !== 'index.html') rmSync(path.join(dist, entryName));
 rmSync(path.join(dist, 'assets'), { recursive: true, force: true });

@@ -40,6 +40,16 @@
     border-radius: 2px;
     outline: none;
     cursor: pointer;
+    /* Enlarge the touch hit area without changing the visual track height. */
+    padding: 12px 0;
+    box-sizing: content-box;
+    background-clip: content-box;
+    touch-action: pan-y;
+  }
+
+  :focus-visible {
+    outline: 2px solid #E05A2B;
+    outline-offset: 2px;
   }
 }
 

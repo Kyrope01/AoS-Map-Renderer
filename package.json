@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build && node scripts/inline-build.mjs",
+    "build": "tsc --noEmit && tsx --test src/voxel/voxel.test.ts src/voxel/playerModel.test.ts src/renderer/shaders.test.ts src/renderer/slice.test.ts src/renderer/gridRaycast.test.ts && tsx scripts/dump-shaders.ts && python3 scripts/check-shaders.py /tmp/shader-out && vite build && node scripts/inline-build.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",

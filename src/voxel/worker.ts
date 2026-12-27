@@ -60,6 +60,7 @@ self.onmessage = (event: MessageEvent<VoxelWorkerRequest>) => {
       mesh.normals.buffer as ArrayBuffer,
       mesh.colors.buffer as ArrayBuffer,
       mesh.ao.buffer as ArrayBuffer,
+      mesh.sunblock.buffer as ArrayBuffer,
       mesh.indices.buffer as ArrayBuffer,
     ]);
 

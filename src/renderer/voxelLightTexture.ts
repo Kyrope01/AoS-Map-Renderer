@@ -7,7 +7,11 @@ import { MAX_VOXEL_LIGHTS, VoxelLight } from '../voxel/types';
  * remain unshadowed.
  */
 export function sortVoxelLightsByIntensity(lights: readonly VoxelLight[]): VoxelLight[] {
-  return [...lights].sort((a, b) => b.intensity - a.intensity);
+  // Compact out lights that contribute nothing (off or zero range) so they are
+  // neither fetched per fragment nor counted against the light cap.
+  return lights
+    .filter((l) => l.intensity > 0 && l.range > 0)
+    .sort((a, b) => b.intensity - a.intensity);
 }
 
 /** Pack voxel lights into a 2-by-MAX_VOXEL_LIGHTS RGBA float texture (strongest first). */
@@ -16,10 +20,9 @@ export function updateVoxelLightTexture(
   lights: readonly VoxelLight[],
   gridOffset: THREE.Vector3,
 ): number {
-  if (lights.length > MAX_VOXEL_LIGHTS) {
-    throw new RangeError(`Only ${MAX_VOXEL_LIGHTS} voxel lights are supported`);
-  }
-  const sorted = sortVoxelLightsByIntensity(lights);
+  // Truncate to the brightest MAX_VOXEL_LIGHTS instead of throwing and leaving
+  // stale texture rows behind.
+  const sorted = sortVoxelLightsByIntensity(lights).slice(0, MAX_VOXEL_LIGHTS);
   const data = texture.image.data as Float32Array;
   const color = new THREE.Color();
   sorted.forEach((light, i) => {

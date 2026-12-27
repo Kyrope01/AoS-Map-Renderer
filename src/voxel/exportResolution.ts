@@ -1,4 +1,6 @@
 export const MAX_EXPORT_LONG_EDGE = 15360; // 16K UHD horizontal resolution
+/** Hard safety cap on export pixel count so no single canvas exceeds browser memory. */
+export const MAX_EXPORT_PIXELS = 64 * 1024 * 1024; // 64 MP
 
 export interface ExportDimensions {
   width: number;
@@ -31,9 +33,27 @@ export function computeUpscaledDimensions(
   const safeW = Math.max(1, Math.round(baseWidth));
   const safeH = Math.max(1, Math.round(baseHeight));
   const maxWidth = getMaxExportWidth(safeW, safeH);
-  const width = Math.min(maxWidth, Math.max(safeW, Math.round(requestedWidth)));
+  let width = Math.min(maxWidth, Math.max(safeW, Math.round(requestedWidth)));
+
+  // Enforce the area budget: clamp the width so width * height (preserving the
+  // viewport aspect ratio) stays within MAX_EXPORT_PIXELS. Never shrink below
+  // the base (viewport) size.
+  const baseArea = safeW * safeH;
+  if (baseArea > MAX_EXPORT_PIXELS) {
+    width = safeW;
+  } else {
+    // width^2 * (safeH / safeW) <= MAX_EXPORT_PIXELS
+    const maxWidthForArea = Math.floor(Math.sqrt((MAX_EXPORT_PIXELS * safeW) / safeH));
+    if (width > maxWidthForArea) width = Math.max(safeW, maxWidthForArea);
+  }
+
   const rawHeight = Math.max(1, Math.round((width * safeH) / safeW));
-  const height = safeH > safeW ? Math.min(MAX_EXPORT_LONG_EDGE, rawHeight) : rawHeight;
+  const height = Math.min(
+    MAX_EXPORT_LONG_EDGE,
+    rawHeight,
+    // Defensive: floating point rounding must not push the area over the cap.
+    Math.max(safeH, Math.floor(MAX_EXPORT_PIXELS / width)),
+  );
   return {
     width,
     height,
@@ -64,11 +84,14 @@ export function canUseSinglePassExport(
   hasComposer: boolean,
   isSoftwareGl: boolean,
 ): boolean {
+  const maxDim = Math.max(1, Math.min(maxTex, maxRb));
   return (
     hasComposer &&
     !isSoftwareGl &&
-    targetW <= maxTex &&
-    targetH <= maxRb &&
+    targetW > 0 &&
+    targetH > 0 &&
+    targetW <= maxDim &&
+    targetH <= maxDim &&
     targetW * targetH <= SINGLE_PASS_MAX_PIXELS
   );
 }

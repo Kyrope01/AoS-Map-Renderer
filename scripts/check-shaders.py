@@ -32,6 +32,8 @@ GLSL_BUILTINS = set(
     unpackUnorm2x16
     vec2 vec3 vec4 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4 bvec2 bvec3 bvec4
     mat2 mat3 mat4 mat2x3 mat2x4 mat3x2 mat3x4 mat4x2 mat4x3
+    sampler2D sampler2DShadow samplerCube sampler3D sampler2DArray
+    samplerExternalOES isampler2D usampler2D
     float int uint bool void
     if else for while do break continue return discard struct const uniform
     varying attribute in out inout layout precision highp mediump lowp
@@ -72,7 +74,16 @@ def declared_names(source: str) -> set:
         source,
     ):
         names.add(match.group(1))
-    # local variables and function parameters
+    # local variables and function parameters (including multi-declarators)
+    for match in re.finditer(
+        r"\b(?:float|int|uint|bool|void|vec[234]|ivec[234]|uvec[234]|bvec[234]|mat[234](?:x[234])?|"
+        r"sampler2D|sampler2DShadow|samplerCube)\s+([^;{}\n]+);",
+        source,
+    ):
+        for decl in match.group(1).split(","):
+            m2 = re.match(r"\s*(?:highp|mediump|lowp)?\s*([a-zA-Z_]\w*)", decl)
+            if m2:
+                names.add(m2.group(1))
     for match in re.finditer(
         r"\b(?:float|int|uint|bool|void|vec[234]|ivec[234]|uvec[234]|bvec[234]|mat[234])\s+"
         r"([a-zA-Z_]\w*)\s*[;=,)\[]",
@@ -121,9 +132,9 @@ def check_file(path: Path) -> None:
     swizzle_names = {"x", "y", "z", "w", "r", "g", "b", "a", "s", "t", "p", "q"}
     for match in re.finditer(r"\b([a-zA-Z_]\w*)\b(?!\s*\()", source):
         name = match.group(1)
-        if name in swizzle_names:
+        if name in swizzle_names or re.fullmatch(r"[xyzwrgba]{1,4}", name):
             continue
-        if name in known or re.fullmatch(r"[A-Za-z_]\d*", name) is None:
+        if name in known:
             continue
         if name.upper() == name:  # #define style constant
             continue

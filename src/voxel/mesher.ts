@@ -7,6 +7,8 @@ export interface BuiltVoxelMeshData {
   normals: Float32Array;
   colors: Float32Array;
   ao: Float32Array;
+  /** Per-vertex Voxlap solid_sunblock factor (0..1), baked like the game mesh. */
+  sunblock: Float32Array;
   indices: Uint16Array | Uint32Array;
   format: VoxelFormat;
   waterColorHex: string | null;
@@ -86,6 +88,10 @@ for (let i = 0; i < 256; i++) {
   SRGB_LUT[i] = srgbToLinear(i);
 }
 
+/** Hard caps that keep a crafted file from exhausting worker memory. */
+export const MAX_MESH_QUADS = 4_000_000;
+export const MAX_MESH_VOLUME = 64 * 1024 * 1024;
+
 /**
  * Builds greedy-meshed typed arrays with per-vertex Voxel AO.
  * Pure worker-safe data builder (no Three.js BufferGeometry allocation).
@@ -115,6 +121,7 @@ export function buildVoxelGeometryData(
       normals: new Float32Array(0),
       colors: new Float32Array(0),
       ao: new Float32Array(0),
+      sunblock: new Float32Array(0),
       indices: new Uint16Array(0),
       format: grid.format,
       waterColorHex,
@@ -129,6 +136,16 @@ export function buildVoxelGeometryData(
   const baseY = mins[1];
   const centerZ = mins[2] + dims[2] * 0.5;
 
+  // Preflight work budget: the generic path probes every cell in the volume
+  // six times. Reject pathological bounding volumes up front instead of
+  // hanging a worker for minutes.
+  const volume = dims[0] * dims[1] * dims[2];
+  if (!(grid instanceof VxlGrid) && volume > MAX_MESH_VOLUME) {
+    throw new Error(
+      `Model too complex to mesh: bounding volume ${dims[0]}×${dims[1]}×${dims[2]} (${volume} cells) exceeds the ${MAX_MESH_VOLUME}-cell limit.`,
+    );
+  }
+
   // Size initial buffer smartly for large .vxl maps vs .kv6 models to avoid resize copies
   let quadCap = grid.format === 'vxl' ? 131072 : 4096;
   let quadCount = 0;
@@ -136,10 +153,16 @@ export function buildVoxelGeometryData(
   let normArr = new Float32Array(quadCap * 4 * 3);
   let colArr = new Float32Array(quadCap * 4 * 3);
   let aoArr = new Float32Array(quadCap * 4);
+  let sunArr = new Float32Array(quadCap * 4);
   let idxArr = new Uint32Array(quadCap * 6);
 
   const growBuffers = () => {
     const nextCap = quadCap * 2;
+    if (nextCap > MAX_MESH_QUADS) {
+      throw new Error(
+        `Model too complex to mesh: exceeds the ${MAX_MESH_QUADS}-quad budget.`,
+      );
+    }
     const growF = (src: Float32Array, stride: number) => {
       const dst = new Float32Array(nextCap * 4 * stride);
       dst.set(src);
@@ -149,6 +172,7 @@ export function buildVoxelGeometryData(
     normArr = growF(normArr, 3);
     colArr = growF(colArr, 3);
     aoArr = growF(aoArr, 1);
+    sunArr = growF(sunArr, 1);
     const nextIdx = new Uint32Array(nextCap * 6);
     nextIdx.set(idxArr);
     idxArr = nextIdx;
@@ -164,6 +188,7 @@ export function buildVoxelGeometryData(
   );
   const maskColor = new Uint32Array(maxSliceArea);
   const maskAo = new Uint16Array(maxSliceArea);
+  const maskSun = new Uint8Array(maxSliceArea);
 
   // Pre-allocated scratch arrays for non-vxl fallback
   const pos = [0, 0, 0];
@@ -173,6 +198,42 @@ export function buildVoxelGeometryData(
   const gridW = grid.width;
   const gridH = grid.height;
   const gridD = grid.depth;
+
+  // Exact Voxlap solid_sunblock (chunk.c): walk diagonally up/-Z from the
+  // voxel subtracting 18,16,...,2 from 127 whenever the swept cell is solid.
+  const sunblockI = (x: number, y: number, z: number): number => {
+    let dec = 18;
+    let i = 127;
+    let sy = y;
+    let sz = z;
+    if (vxlGrid) {
+      const sl = vxlGrid.solidLo;
+      const sh = vxlGrid.solidHi;
+      while (dec && sy < gridH) {
+        sy++;
+        sz--;
+        let wz = sz % gridD;
+        if (wz < 0) wz += gridD;
+        let wx = x % gridW;
+        if (wx < 0) wx += gridW;
+        const colIdx = wz * gridW + wx;
+        const solid =
+          sy < 32 ? ((sl[colIdx] >>> sy) & 1) !== 0 : ((sh[colIdx] >>> (sy - 32)) & 1) !== 0;
+        if (solid) i -= dec;
+        dec -= 2;
+      }
+    } else {
+      while (dec && sy < gridH) {
+        sy++;
+        sz--;
+        if (sy < gridH && sz >= 0 && sz < gridD && x >= 0 && x < gridW) {
+          if (grid.isSolid(x, sy, sz)) i -= dec;
+        }
+        dec -= 2;
+      }
+    }
+    return i;
+  };
 
   // Precompute active Y bitmasks within bounds so horizontal slices skip empty sky layers instantly.
   let usedYLo = 0;
@@ -315,6 +376,7 @@ export function buildVoxelGeometryData(
             const cell = v * uMax + u;
             maskColor[cell] = col;
             maskAo[cell] = aoSig;
+            maskSun[cell] = sunblockI(isXAxis ? worldD : worldU, worldY, isXAxis ? worldU : worldD);
             anyFace = true;
           }
 
@@ -383,6 +445,7 @@ export function buildVoxelGeometryData(
             const cell = v * uMax + u;
             maskColor[cell] = col;
             maskAo[cell] = aoSig;
+            maskSun[cell] = sunblockI(isXAxis ? worldD : worldU, worldY, isXAxis ? worldU : worldD);
             anyFace = true;
           }
         }
@@ -455,6 +518,7 @@ export function buildVoxelGeometryData(
             const cell = rowOffset + u;
             maskColor[cell] = col;
             maskAo[cell] = aoSig;
+            maskSun[cell] = sunblockI(worldX, worldY, worldZ);
             anyFace = true;
           }
         }
@@ -498,6 +562,7 @@ export function buildVoxelGeometryData(
             const cell = rowOffset + u;
             maskColor[cell] = col;
             maskAo[cell] = ao00 | (ao10 << 2) | (ao11 << 4) | (ao01 << 6);
+            maskSun[cell] = sunblockI(pos[0], pos[1], pos[2]);
             anyFace = true;
           }
         }
@@ -520,6 +585,7 @@ export function buildVoxelGeometryData(
             continue;
           }
           const aoSig = maskAo[idx];
+          const sunVal = maskSun[idx] / 127;
 
           // Expand width along u
           let w = 1;
@@ -625,6 +691,11 @@ export function buildVoxelGeometryData(
           aoArr[baseVert + 2] = a11;
           aoArr[baseVert + 3] = a01;
 
+          sunArr[baseVert] = sunVal;
+          sunArr[baseVert + 1] = sunVal;
+          sunArr[baseVert + 2] = sunVal;
+          sunArr[baseVert + 3] = sunVal;
+
           // Flip quad diagonal to prevent anisotropic AO interpolation creasing
           const flipDiag = a00 + a11 < a10 + a01;
           const iBase = quadCount * 6;
@@ -678,6 +749,7 @@ export function buildVoxelGeometryData(
   const normals = normArr.slice(0, vCount * 3);
   const colors = colArr.slice(0, vCount * 3);
   const ao = aoArr.slice(0, vCount);
+  const sunblock = sunArr.slice(0, vCount);
 
   let indices: Uint16Array | Uint32Array;
   if (vCount <= 65535) {
@@ -693,6 +765,7 @@ export function buildVoxelGeometryData(
     normals,
     colors,
     ao,
+    sunblock,
     indices,
     format: grid.format,
     waterColorHex,
@@ -712,6 +785,7 @@ export function hydrateVoxelGeometry(data: BuiltVoxelMeshData): BuiltVoxelMesh {
   geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3));
   geometry.setAttribute('aAo', new THREE.BufferAttribute(data.ao, 1));
+  geometry.setAttribute('aSunblock', new THREE.BufferAttribute(data.sunblock, 1));
   geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
 
   if (data.positions.length === 0) {

@@ -350,6 +350,11 @@ export function ControlSidebar({
   onClearPlayers,
 }: ControlSidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTab>('shaders');
+  // Effective tab: the Turntable tab only exists for .kv6 models. If the active
+  // tab disappears after loading a .vxl/no model, fall back to Shaders so the
+  // body is never blank and no hidden tab stays selected.
+  const effectiveTab: SidebarTab =
+    activeTab === 'turntable' && stats?.format !== 'kv6' ? 'shaders' : activeTab;
   const [lightsOpen, setLightsOpen] = useState(false);
   const [playersOpen, setPlayersOpen] = useState(false);
 
@@ -427,12 +432,13 @@ export function ControlSidebar({
 
       {/* Tab Switcher */}
       <div
-        className={`grid grid-cols-[minmax(0,1fr)_minmax(0,1.52fr)_minmax(0,1fr)_minmax(0,1.08fr)_minmax(0,1fr)] gap-1 p-1.5 border-b ${dividerClass}`}
+        style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}
+        className={`grid gap-1 p-1.5 border-b ${dividerClass}`}
         role="tablist"
       >
         {tabs.map((tab) => {
           const Icon = tab.icon;
-          const isSelected = activeTab === tab.id;
+          const isSelected = effectiveTab === tab.id;
           return (
             <button
               key={tab.id}
@@ -455,7 +461,7 @@ export function ControlSidebar({
 
       {/* Scrollable Tab Body */}
       <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-4">
-        {activeTab === 'turntable' && stats?.format === 'kv6' && (
+        {effectiveTab === 'turntable' && stats?.format === 'kv6' && (
           <div className="space-y-4">
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -498,7 +504,7 @@ export function ControlSidebar({
           </div>
         )}
 
-        {activeTab === 'effects' && (
+        {effectiveTab === 'effects' && (
           <div className="space-y-4">
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -820,7 +826,7 @@ export function ControlSidebar({
           </div>
         )}
 
-        {activeTab === 'shaders' && (
+        {effectiveTab === 'shaders' && (
           <div className="space-y-4">
             {SHADER_CATEGORIES.map((category, idx) => {
               const presets = SHADER_PRESETS.filter((p) => p.category === category.id);
@@ -862,7 +868,7 @@ export function ControlSidebar({
           </div>
         )}
 
-        {activeTab === 'material' && (
+        {effectiveTab === 'material' && (
           <div className="space-y-4">
             <div className="space-y-3">
               <span className={sectionLabel}>Surface & Shading</span>
@@ -944,7 +950,7 @@ export function ControlSidebar({
           </div>
         )}
 
-        {activeTab === 'atmosphere' && (
+        {effectiveTab === 'atmosphere' && (
           <div className="space-y-4">
             {/* Sky & Atmosphere Presets */}
             <div className="space-y-2">
@@ -1281,7 +1287,7 @@ export function ControlSidebar({
           </div>
         )}
 
-        {activeTab === 'camera' && (
+        {effectiveTab === 'camera' && (
           <div className="space-y-4">
             <div className="space-y-2.5">
               <span className={sectionLabel}>Navigation</span>

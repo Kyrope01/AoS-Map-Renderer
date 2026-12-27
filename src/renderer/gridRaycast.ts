@@ -152,14 +152,23 @@ export function raycastVoxelGrid(
   let nx = entryNx;
   let ny = entryNy;
   let nz = entryNz;
-  let prevSolid = entryAxis === -1 ? grid.isSolid(ix, iy, iz) : false;
+  const entrySolid = entryAxis === -1 ? grid.isSolid(ix, iy, iz) : false;
+  const entryVisible =
+    entrySolid &&
+    (!isVisible ||
+      isVisible(
+        ix + 0.5 - gridOffset.x,
+        iy + 0.5 - gridOffset.y,
+        iz + 0.5 - gridOffset.z,
+      ));
+  let prevSolid = entryVisible;
 
   const maxSteps = W + H + D + 16;
   for (let step = 0; step < maxSteps; step++) {
     if (ix < 0 || ix >= W || iy < 0 || iy >= H || iz < 0 || iz >= D) break;
 
     const solid = grid.isSolid(ix, iy, iz);
-    if (solid && !prevSolid) {
+    if (solid) {
       const visible =
         !isVisible ||
         isVisible(
@@ -168,21 +177,29 @@ export function raycastVoxelGrid(
           iz + 0.5 - gridOffset.z,
         );
       if (visible) {
-        return {
-          point: new THREE.Vector3(
-            origin.x + dx * tCurrent,
-            origin.y + dy * tCurrent,
-            origin.z + dz * tCurrent,
-          ),
-          normal: new THREE.Vector3(nx, ny, nz),
-          x: ix,
-          y: iy,
-          z: iz,
-          distance: tCurrent,
-        };
+        // Only a visible solid enters the hit check; a slice-clipped solid must
+        // not mask the kept voxels behind it in the same contiguous mass.
+        if (!prevSolid) {
+          return {
+            point: new THREE.Vector3(
+              origin.x + dx * tCurrent,
+              origin.y + dy * tCurrent,
+              origin.z + dz * tCurrent,
+            ),
+            normal: new THREE.Vector3(nx, ny, nz),
+            x: ix,
+            y: iy,
+            z: iz,
+            distance: tCurrent,
+          };
+        }
+        prevSolid = true;
+      } else {
+        prevSolid = false;
       }
+    } else {
+      prevSolid = false;
     }
-    prevSolid = solid;
 
     if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
       tCurrent = tMaxX;
